@@ -1,0 +1,450 @@
+from fastapi import FastAPI, Header, Request, HTTPException
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from dotenv import load_dotenv
+import os
+import hmac
+import hashlib
+import json
+from typing import Optional, List
+from datetime import datetime
+
+from backend.services.store import Store
+from backend.schemas import WebhookPayload, Progress
+
+load_dotenv()
+
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "data.db"))
+AUTO_MERGE = os.getenv("AUTO_MERGE", "false").lower() == "true"
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "http://localhost:5173")
+
+app = FastAPI(title="Webhook receiver")
+
+# CORS for dashboard
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Allow all origins for development
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# initialize DB/store
+store = Store(DB_PATH)
+
+# Demo data for /status/all endpoint
+DEMO_DB = {
+    "BRANCH-123": {
+        "jiraKey": "BRANCH-123",
+        "title": "Login page",
+        "branch": "BRANCH-123-login",
+        "status": "In Progress",
+        "percent": 65,
+        "updatedAt": "2025-11-01T10:15:00Z",
+        "subtasks": [
+            {"label": "Route /login", "done": True},
+            {"label": "UI form with email+password", "done": True},
+            {"label": "Error handling", "done": False},
+            {"label": "Basic tests", "done": False},
+        ],
+        "lastCommit": {
+            "sha": "a1b2c3d",
+            "message": "feat(login): add form validation + POST /login",
+            "author": "dev@team.com",
+            "time": "2025-11-01T10:10:00Z",
+        },
+        "traces": [
+            {
+                "step": "webhook_received",
+                "detail": "Git push detected on BRANCH-123-login (2 files changed)",
+                "ts": "2025-11-01T10:10:10Z",
+            },
+            {
+                "step": "code_agent",
+                "detail": "Diff analysis matched 2 checklist items (route, form)",
+                "ts": "2025-11-01T10:10:12Z",
+            },
+            {
+                "step": "task_agent",
+                "detail": "JIRA updated → In Progress; comment posted",
+                "ts": "2025-11-01T10:10:14Z",
+            },
+            {
+                "step": "comms_agent",
+                "detail": "Slack summary posted to #project-alpha",
+                "ts": "2025-11-01T10:10:16Z",
+            },
+        ],
+    },
+    "BRANCH-124": {
+        "jiraKey": "BRANCH-124",
+        "title": "Password reset",
+        "branch": "BRANCH-124-reset",
+        "status": "To Do",
+        "percent": 0,
+        "updatedAt": "2025-11-01T08:20:00Z",
+        "subtasks": [
+            {"label": "DB token table", "done": False},
+            {"label": "Email template", "done": False},
+            {"label": "Reset endpoint", "done": False},
+        ],
+        "lastCommit": None,
+        "traces": [],
+    },
+    "BRANCH-125": {
+        "jiraKey": "BRANCH-125",
+        "title": "Session timeout",
+        "branch": "BRANCH-125-timeout",
+        "status": "In Review",
+        "percent": 90,
+        "updatedAt": "2025-11-01T09:00:00Z",
+        "subtasks": [
+            {"label": "Config env var", "done": True},
+            {"label": "Middleware", "done": True},
+            {"label": "Edge case tests", "done": True},
+            {"label": "Docs", "done": False},
+        ],
+        "lastCommit": {
+            "sha": "d9e8f7c",
+            "message": "docs: add session timeout docs + cleanup",
+            "author": "dev2@team.com",
+            "time": "2025-11-01T08:50:00Z",
+        },
+        "traces": [
+            {
+                "step": "code_agent",
+                "detail": "All checklist items matched except Docs",
+                "ts": "2025-11-01T08:48:00Z",
+            },
+            {
+                "step": "task_agent",
+                "detail": "JIRA moved to In Review",
+                "ts": "2025-11-01T08:49:00Z",
+            },
+            {
+                "step": "coordinator",
+                "detail": "Awaiting human approval for merge",
+                "ts": "2025-11-01T08:49:30Z",
+            },
+        ],
+    },
+}
+
+
+def verify_github_signature(secret: str, signature_header: str, body: bytes) -> bool:
+    if not signature_header:
+        return False
+    try:
+        sig_prefix = "sha256="
+        if not signature_header.startswith(sig_prefix):
+            return False
+        sig = signature_header[len(sig_prefix):]
+        mac = hmac.new(secret.encode(), msg=body, digestmod=hashlib.sha256)
+        expected = mac.hexdigest()
+        return hmac.compare_digest(expected, sig)
+    except Exception:
+        return False
+
+
+@app.post("/webhooks/git")
+async def receive_webhook(
+    request: Request,
+    x_hub_signature_256: Optional[str] = Header(None),
+    x_github_event: Optional[str] = Header(None),
+    x_gitlab_token: Optional[str] = Header(None),
+    x_gitlab_event: Optional[str] = Header(None),
+):
+    # read raw body for signature verification
+    body = await request.body()
+
+    # Validate secret
+    if x_hub_signature_256:
+        # GitHub HMAC-SHA256 signature
+        if not WEBHOOK_SECRET:
+            raise HTTPException(status_code=500, detail="Server webhook secret not configured")
+        if not verify_github_signature(WEBHOOK_SECRET, x_hub_signature_256, body):
+            raise HTTPException(status_code=401, detail="Invalid GitHub signature")
+        source = "github"
+    elif x_gitlab_token:
+        # GitLab token header
+        if not WEBHOOK_SECRET:
+            raise HTTPException(status_code=500, detail="Server webhook secret not configured")
+        if not hmac.compare_digest(x_gitlab_token, WEBHOOK_SECRET):
+            raise HTTPException(status_code=401, detail="Invalid GitLab token")
+        source = "gitlab"
+    else:
+        # no recognized authentication header
+        raise HTTPException(status_code=401, detail="No webhook signature/token provided")
+
+    # parse JSON (safe fallback)
+    try:
+        payload_json = await request.json()
+    except Exception:
+        # try decode from body
+        try:
+            payload_json = json.loads(body.decode("utf-8"))
+        except Exception:
+            payload_json = {}
+
+    # Build a light-weight normalized payload
+    repo = None
+    branch = None
+    commit_messages = []
+    changed_files = []
+
+    # GitHub push event
+    if x_github_event == "push" or payload_json.get("ref"):
+        # repo
+        repo = payload_json.get("repository", {}).get("full_name") or payload_json.get("repository", {}).get("name")
+        # ref: refs/heads/branch
+        ref = payload_json.get("ref")
+        if isinstance(ref, str) and ref.startswith("refs/heads/"):
+            branch = ref.split("refs/heads/")[-1]
+        # commits
+        for c in payload_json.get("commits", []) or []:
+            msg = c.get("message")
+            if msg:
+                commit_messages.append(msg)
+            # collect changed files
+            for f in (c.get("added", []) or []) + (c.get("removed", []) or []) + (c.get("modified", []) or []):
+                if f not in changed_files:
+                    changed_files.append(f)
+
+    # GitHub pull_request
+    if x_github_event == "pull_request" or payload_json.get("pull_request"):
+        pr = payload_json.get("pull_request", {})
+        repo = repo or payload_json.get("repository", {}).get("full_name")
+        branch = branch or pr.get("base", {}).get("ref")
+        # attempt to collect title/body
+        title = pr.get("title")
+        body_text = pr.get("body")
+        if title:
+            commit_messages.append(f"PR: {title}")
+        if body_text:
+            commit_messages.append(body_text)
+
+    # GitLab push / merge request
+    if x_gitlab_event == "Push Hook" or payload_json.get("object_kind") == "push":
+        repo = repo or payload_json.get("project", {}).get("path_with_namespace")
+        ref = payload_json.get("ref")
+        if isinstance(ref, str) and ref.startswith("refs/heads/"):
+            branch = branch or ref.split("refs/heads/")[-1]
+        for c in payload_json.get("commits", []) or []:
+            msg = c.get("message")
+            if msg:
+                commit_messages.append(msg)
+            for f in (c.get("added", []) or []) + (c.get("removed", []) or []) + (c.get("modified", []) or []):
+                if f not in changed_files:
+                    changed_files.append(f)
+
+    if payload_json.get("object_kind") == "merge_request" or x_gitlab_event == "Merge Request Hook":
+        mr = payload_json.get("object_attributes", {})
+        repo = repo or payload_json.get("project", {}).get("path_with_namespace")
+        branch = branch or mr.get("target_branch")
+        title = mr.get("title")
+        description = mr.get("description")
+        if title:
+            commit_messages.append(f"MR: {title}")
+        if description:
+            commit_messages.append(description)
+
+    normalized = {
+        "source": source,
+        "repo": repo,
+        "branch": branch,
+        "commit_messages": commit_messages,
+        "changed_files": changed_files,
+        "raw": payload_json,
+        "received_at": datetime.utcnow().isoformat() + "Z",
+    }
+
+    # persist event
+    try:
+        store.save_event(source=source, repo=repo, branch=branch, payload=normalized)
+    except Exception as e:
+        # log/store error; but still return success to webhook sender to avoid retries
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+
+    return {"ok": True, "received": normalized}
+
+
+@app.get("/status/all")
+def get_all_status():
+    """Get all ticket statuses for the dashboard."""
+    return list(DEMO_DB.values())
+
+
+@app.get("/status/{jira_key}")
+def get_status(jira_key: str):
+    row = store.get_latest_progress(jira_key)
+    if not row:
+        raise HTTPException(status_code=404, detail="No progress found for this jira key")
+    return row
+
+
+@app.get("/traces/{jira_key}")
+def get_traces(jira_key: str):
+    """Get all trace entries for a JIRA key."""
+    traces = store.get_traces_by_jira_key(jira_key)
+    return {"jira_key": jira_key, "traces": traces}
+
+
+@app.post("/approve/merge/{jira_key}")
+async def approve_merge(jira_key: str):
+    """
+    Human-in-loop approval gate for merging.
+    
+    Works with both demo data (DEMO_DB) and real SQLite data (store).
+    """
+    # First check demo DB
+    if jira_key in DEMO_DB:
+        item = DEMO_DB[jira_key]
+        item["status"] = "Done"
+        item["percent"] = 100
+        item["updatedAt"] = datetime.utcnow().isoformat() + "Z"
+        item["traces"].append({
+            "step": "human_approval",
+            "detail": "Owner approved; PR merge simulated",
+            "ts": item["updatedAt"]
+        })
+        # TODO (stretch): call Git provider API to actually merge when ready
+        return {"ok": True, "jira_key": jira_key, "approved": True}
+    
+    # Fall back to SQLite store
+    try:
+        # Get current progress
+        progress = store.get_latest_progress(jira_key)
+        if not progress:
+            raise HTTPException(status_code=404, detail=f"No progress found for {jira_key}")
+        
+        state = progress.get("state", {})
+        
+        # Log approval trace
+        store.add_trace_by_jira_key(
+            jira_key=jira_key,
+            message="Human approval granted for merge",
+            metadata={"approved_by": "dashboard_user", "auto_merge": AUTO_MERGE}
+        )
+        
+        # Update progress state
+        state["approved"] = True
+        state["approved_at"] = datetime.utcnow().isoformat() + "Z"
+        store.upsert_progress(jira_key, state)
+        
+        # Transition JIRA to "In Review" (optional, requires JIRA client)
+        try:
+            from backend.services.jira_client import JiraClient
+            jira_client = JiraClient()
+            jira_client.transition_issue(jira_key, "In Review")
+            jira_client.add_comment(jira_key, "✅ Merge approved via dashboard. Moving to In Review.")
+            
+            store.add_trace_by_jira_key(
+                jira_key=jira_key,
+                message="JIRA transitioned to In Review"
+            )
+        except Exception as e:
+            # Non-fatal: log but continue
+            store.add_trace_by_jira_key(
+                jira_key=jira_key,
+                message=f"Failed to transition JIRA: {str(e)}"
+            )
+        
+        # AUTO_MERGE: Call provider API to merge PR (stretch goal)
+        if AUTO_MERGE:
+            try:
+                # Get PR/MR info from state
+                pr_url = state.get("pr_url")
+                repo = state.get("repo")
+                pr_number = state.get("pr_number")
+                
+                if pr_url and repo:
+                    from backend.services.git_client import detect_provider
+                    provider = detect_provider(repo)
+                    
+                    if provider == "github":
+                        _auto_merge_github(repo, pr_number)
+                    elif provider == "gitlab":
+                        _auto_merge_gitlab(repo, pr_number)
+                    
+                    store.add_trace_by_jira_key(
+                        jira_key=jira_key,
+                        message=f"Auto-merge triggered for {pr_url}"
+                    )
+                else:
+                    store.add_trace_by_jira_key(
+                        jira_key=jira_key,
+                        message="Auto-merge skipped: PR info not found in state"
+                    )
+            except Exception as e:
+                store.add_trace_by_jira_key(
+                    jira_key=jira_key,
+                    message=f"Auto-merge failed: {str(e)}"
+                )
+        
+        return {
+            "ok": True,
+            "jira_key": jira_key,
+            "approved": True,
+            "auto_merge_attempted": AUTO_MERGE
+        }
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _auto_merge_github(repo: str, pr_number: int):
+    """Auto-merge GitHub PR using API."""
+    import requests
+    from backend.services.git_client import parse_repo_identifier
+    
+    token = os.getenv("GITHUB_TOKEN")
+    if not token:
+        raise Exception("GITHUB_TOKEN required for auto-merge")
+    
+    repo_id = parse_repo_identifier(repo, "github")
+    url = f"https://api.github.com/repos/{repo_id}/pulls/{pr_number}/merge"
+    
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    
+    # Merge with squash method
+    data = {
+        "merge_method": "squash",
+        "commit_title": "Auto-merge approved via dashboard"
+    }
+    
+    response = requests.put(url, headers=headers, json=data, timeout=30)
+    response.raise_for_status()
+
+
+def _auto_merge_gitlab(repo: str, mr_iid: int):
+    """Auto-merge GitLab MR using API."""
+    import requests
+    import urllib.parse
+    from backend.services.git_client import parse_repo_identifier
+    
+    token = os.getenv("GITLAB_TOKEN")
+    if not token:
+        raise Exception("GITLAB_TOKEN required for auto-merge")
+    
+    repo_id = parse_repo_identifier(repo, "gitlab")
+    encoded_repo_id = urllib.parse.quote(repo_id, safe="")
+    
+    url = f"https://gitlab.com/api/v4/projects/{encoded_repo_id}/merge_requests/{mr_iid}/merge"
+    
+    headers = {
+        "PRIVATE-TOKEN": token
+    }
+    
+    data = {
+        "merge_when_pipeline_succeeds": True,
+        "squash": True
+    }
+    
+    response = requests.put(url, headers=headers, json=data, timeout=30)
+    response.raise_for_status()

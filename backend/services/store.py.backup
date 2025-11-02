@@ -1,0 +1,129 @@
+import sqlite3
+import json
+import os
+from typing import Optional, Any, Dict, List
+from datetime import datetime
+
+
+class Store:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        # ensure directory exists
+        dirpath = os.path.dirname(db_path)
+        if dirpath and not os.path.exists(dirpath):
+            os.makedirs(dirpath, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._migrate()
+
+    def _migrate(self):
+        cur = self.conn.cursor()
+        # events: store incoming webhook events
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT,
+                repo TEXT,
+                branch TEXT,
+                payload TEXT,
+                received_at TEXT
+            )
+            """
+        )
+        # progress: key -> latest state JSON
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS progress (
+                jira_key TEXT PRIMARY KEY,
+                state TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+        # traces: arbitrary traces related to events
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER,
+                jira_key TEXT,
+                message TEXT,
+                metadata TEXT,
+                created_at TEXT
+            )
+            """
+        )
+        # Add index for jira_key lookups
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_traces_jira_key ON traces(jira_key)")
+        self.conn.commit()
+
+    def save_event(self, source: str, repo: Optional[str], branch: Optional[str], payload: Dict[str, Any]):
+        cur = self.conn.cursor()
+        payload_text = json.dumps(payload, ensure_ascii=False)
+        received_at = payload.get("received_at") or datetime.utcnow().isoformat() + "Z"
+        cur.execute(
+            "INSERT INTO events (source, repo, branch, payload, received_at) VALUES (?, ?, ?, ?, ?)",
+            (source, repo, branch, payload_text, received_at),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def get_latest_progress(self, jira_key: str) -> Optional[Dict[str, Any]]:
+        cur = self.conn.cursor()
+        cur.execute("SELECT jira_key, state, updated_at FROM progress WHERE jira_key = ?", (jira_key,))
+        row = cur.fetchone()
+        if not row:
+            return None
+        try:
+            state = json.loads(row[1]) if row[1] else {}
+        except Exception:
+            state = {}
+        return {"jira_key": row[0], "state": state, "updated_at": row[2]}
+
+    def upsert_progress(self, jira_key: str, state: Dict[str, Any]):
+        cur = self.conn.cursor()
+        state_text = json.dumps(state, ensure_ascii=False)
+        updated_at = datetime.utcnow().isoformat() + "Z"
+        cur.execute("INSERT INTO progress (jira_key, state, updated_at) VALUES (?, ?, ?) ON CONFLICT(jira_key) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at", (jira_key, state_text, updated_at))
+        self.conn.commit()
+
+    def add_trace(self, event_id: int, message: str):
+        cur = self.conn.cursor()
+        created_at = datetime.utcnow().isoformat() + "Z"
+        cur.execute("INSERT INTO traces (event_id, message, created_at) VALUES (?, ?, ?)", (event_id, message, created_at))
+        self.conn.commit()
+
+    def add_trace_by_jira_key(self, jira_key: str, message: str, metadata: Optional[Dict[str, Any]] = None):
+        """Add a trace entry associated with a JIRA key."""
+        cur = self.conn.cursor()
+        created_at = datetime.utcnow().isoformat() + "Z"
+        metadata_text = json.dumps(metadata, ensure_ascii=False) if metadata else None
+        cur.execute(
+            "INSERT INTO traces (jira_key, message, metadata, created_at) VALUES (?, ?, ?, ?)",
+            (jira_key, message, metadata_text, created_at)
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def get_traces_by_jira_key(self, jira_key: str) -> List[Dict[str, Any]]:
+        """Get all trace entries for a JIRA key, ordered by creation time."""
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT id, message, metadata, created_at FROM traces WHERE jira_key = ? ORDER BY created_at ASC",
+            (jira_key,)
+        )
+        rows = cur.fetchall()
+        traces = []
+        for row in rows:
+            try:
+                metadata = json.loads(row[2]) if row[2] else {}
+            except Exception:
+                metadata = {}
+            traces.append({
+                "id": row[0],
+                "message": row[1],
+                "metadata": metadata,
+                "created_at": row[3]
+            })
+        return traces
